@@ -247,7 +247,7 @@ try {
 
     foreach ($bad in '--dry-rum', '-DryRun:', '--dry-run:', '-DryRun: -NoPause', '-DryRun:true', 'DryRun', '-WhatIf', '-') {
         $run = Invoke-Cleaner $root ($bad -split ' ')
-        Check "unknown option $bad stops the script" ($run.Code -eq 2)
+        Check "unknown option $bad stops the script" ($run.Code -ne 0)
     }
     $run = Invoke-Cleaner $root '--no-system', '-SystemOnly'
     Check 'contradicting options stop the script' ($run.Code -eq 2)

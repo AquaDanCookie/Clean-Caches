@@ -862,7 +862,7 @@ function Step-WindowsTemp {
 
 function Get-DeliverySize {
     $sum = [long]0
-    foreach ($item in @(Get-DeliveryOptimizationStatus)) {
+    foreach ($item in @(Get-DeliveryOptimizationStatus -WarningAction SilentlyContinue)) {
         if ($item.PSObject.Properties['FileSizeInCache']) { $sum += [long]$item.FileSizeInCache }
     }
     $sum

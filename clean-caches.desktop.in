@@ -1,0 +1,25 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Clean Cache & Temp Files
+GenericName=Disk Space Cleaner
+Comment=Frees space held by caches that apps rebuild
+Exec=konsole --hold -e @BIN@ --no-pause
+Icon=clean-caches
+Terminal=false
+Categories=System;
+Keywords=clean;cache;temp;junk;free;space;disk;trash;pacman;
+StartupNotify=false
+Actions=preview;no-password;deep;
+
+[Desktop Action preview]
+Name=Preview Without Deleting
+Exec=konsole --hold -e @BIN@ --dry-run --no-pause
+
+[Desktop Action no-password]
+Name=Clean Without Password
+Exec=konsole --hold -e @BIN@ --no-system --no-pause
+
+[Desktop Action deep]
+Name=Deep Clean (Shader Caches Too)
+Exec=konsole --hold -e @BIN@ --deep --no-pause

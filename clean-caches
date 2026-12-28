@@ -1,0 +1,804 @@
+#!/usr/bin/env bash
+#
+# clean-caches: narrated cache cleaner for KDE on CachyOS/Arch
+#
+# Removes only files that applications rebuild or re-download on their own.
+# Documents, downloads, settings and installed programs are never touched.
+#
+# Usage:
+#   clean-caches               clean the user caches, then offer the root steps
+#   clean-caches --dry-run     show what would be removed, delete nothing
+#   clean-caches --no-system   never ask for a password
+#   clean-caches --system-only only the root steps (package cache, journal,
+#                              crash dumps)
+#   clean-caches --check-sudo  report whether sudo is usable right now
+#   clean-caches --deep        also clear GPU shader caches and a few app caches
+#                              that are slow to rebuild; the next game or app
+#                              launch is slower while they come back
+#   clean-caches --purge-pkg-cache
+#                              drop every cached package, not only old
+#                              versions; pacman re-downloads one if needed
+#   clean-caches --no-pause    do not wait for Enter at the end
+#
+# sudo rules:
+#   * sudo is never called without a real terminal. Without one, PAM records
+#     a failed attempt, and three of those lock sudo for 10 minutes.
+#   * After the single password prompt, every sudo call uses -n, so an
+#     expired timestamp fails visibly instead of prompting mid-run.
+#   * sudo's output is never discarded, so a refusal or lockout is visible.
+
+set -uo pipefail
+umask 077
+
+# Decided before the log redirect replaces stdout, so it reflects the real
+# terminal. sudo must never run without one.
+HAVE_TTY=0
+[[ -t 0 && -t 1 ]] && HAVE_TTY=1
+
+if [[ -t 1 ]]; then
+    R=$'\033[0m'; B=$'\033[1m'; D=$'\033[2m'
+    GREEN=$'\033[38;5;114m'; YELLOW=$'\033[38;5;221m'
+    RED=$'\033[38;5;203m'; CYAN=$'\033[38;5;153m'
+else
+    R=""; B=""; D=""; GREEN=""; YELLOW=""; RED=""; CYAN=""
+fi
+RULE="${D}──────────────────────────────────────────────────────────────${R}"
+
+DRY_RUN=0
+NO_PAUSE=0
+SKIP_SYSTEM=0
+SYSTEM_ONLY=0
+CHECK_SUDO=0
+PURGE_PKG=0
+DEEP=0
+
+usage() {
+    awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"
+}
+
+for arg in "$@"; do
+    case "$arg" in
+        --dry-run|-n)        DRY_RUN=1 ;;
+        --no-pause)          NO_PAUSE=1 ;;
+        --no-system)         SKIP_SYSTEM=1 ;;
+        --system-only)       SYSTEM_ONLY=1 ;;
+        --check-sudo)        CHECK_SUDO=1 ;;
+        --purge-pkg-cache)   PURGE_PKG=1 ;;
+        --deep)              DEEP=1 ;;
+        -h|--help)           usage; exit 0 ;;
+        *) printf 'Unknown option: %s (try --help)\n' "$arg"; exit 2 ;;
+    esac
+done
+
+if (( SKIP_SYSTEM && SYSTEM_ONLY )); then
+    printf '%s--no-system and --system-only contradict each other.%s\n' "$RED" "$R"
+    exit 2
+fi
+
+TOTAL_FREED_KB=0
+STEP=0
+TOTAL_STEPS=0
+HAD_ERROR=0
+ROOT_READY=0
+LOG=""
+MISSING=()
+declare -A TOUCHED=()
+
+DEEP_PATHS=(
+    "$HOME/.cache/nvidia"
+    "$HOME/.cache/mesa_shader_cache"
+    "$HOME/.cache/mesa_shader_cache_db"
+    "$HOME/.cache/Antra"
+    "$HOME/.cache/lm-studio-updater"
+)
+
+# Helpers
+
+du_kb() { du -sk -- "$1" 2>/dev/null | cut -f1 | grep . || echo 0; }
+
+# Space that deleting a path really frees, in KiB. A hard-linked file counts
+# only when all its links are inside the path: uv links cache files into
+# projects, so removing the cache copy alone frees nothing.
+kb_of() {
+    [[ -e "$1" ]] || { echo 0; return; }
+    find "$1" -xdev \( -type f -links +1 -printf 'L %i %n %k\n' \) -o -printf 'S %k\n' 2>/dev/null \
+        | awk '$1 == "S" { s += $2; next }
+               { seen[$2]++; links[$2] = $3; kb[$2] = $4 }
+               END { for (i in seen) if (seen[i] >= links[i]) s += kb[i]; print s + 0 }'
+}
+
+human() {
+    numfmt --to=iec --suffix=B --format='%.1f' "$(( ${1:-0} * 1024 ))" 2>/dev/null \
+        || echo "${1:-0} KiB"
+}
+
+short() {
+    local p=${1#"$HOME"/.cache/}
+    p=${p#"$HOME"/}
+    (( ${#p} > 44 )) && p="${p:0:41}..."
+    printf '%s' "$p"
+}
+
+# Remembers which top-level ~/.cache folders this run worked on, so the
+# closing report lists only the ones it never touched.
+touch_top() {
+    local t=${1#"$HOME"/.cache/}
+    [[ "$t" == "$1" ]] || TOUCHED[${t%%/*}]=1
+}
+
+flush_missing() {
+    (( ${#MISSING[@]} )) || return 0
+    local list
+    printf -v list '%s, ' "${MISSING[@]}"
+    printf '   %s· not present: %s%s\n' "$D" "${list%, }" "$R"
+    MISSING=()
+}
+
+banner() {
+    flush_missing
+    STEP=$((STEP + 1))
+    # Keeps the sudo timestamp alive between steps without ever prompting.
+    (( ROOT_READY )) && sudo -n -v 2>/dev/null
+    printf '\n%s\n' "$RULE"
+    printf ' %s[%d/%d]%s %s%s%s\n' "$CYAN" "$STEP" "$TOTAL_STEPS" "$R" "$B" "$1" "$R"
+    [[ -n "${2:-}" ]] && printf ' %s%s%s\n' "$D" "$2" "$R"
+    printf '%s\n' "$RULE"
+}
+
+note()  { printf '   %s·%s %s\n' "$D" "$R" "$*"; }
+good()  { printf '   %s✓%s %s\n' "$GREEN" "$R" "$*"; }
+warn()  { printf '   %s!%s %s\n' "$YELLOW" "$R" "$*"; }
+fail()  { printf '   %sx%s %s\n' "$RED" "$R" "$*"; HAD_ERROR=1; }
+
+assert_wipeable() {
+    [[ "$1" == *..* ]] && return 1
+    case "$1" in
+        "$HOME"/.cache/?*)                          return 0 ;;
+        "$HOME"/.local/share/Trash)                 return 0 ;;
+        "$HOME"/.local/share/Trash/files)           return 0 ;;
+        "$HOME"/.local/share/Trash/info)            return 0 ;;
+        "$HOME"/.npm/_cacache|"$HOME"/.npm/_npx)    return 0 ;;
+        "$HOME"/.bun/install/cache)                 return 0 ;;
+        "$HOME"/.cargo/registry/cache)              return 0 ;;
+        "$HOME"/.cargo/registry/src)                return 0 ;;
+        "$HOME"/.cargo/git/checkouts)               return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Delete cache paths; applications recreate them on next use.
+wipe() {
+    local d kb left name shared
+    for d in "$@"; do
+        name=$(short "$d")
+        [[ -e "$d" || -L "$d" ]] || { MISSING+=("$name"); continue; }
+        if ! assert_wipeable "$d"; then
+            fail "refusing to delete $d (not on the cache list)"
+            continue
+        fi
+        touch_top "$d"
+        kb=$(kb_of "$d")
+        shared=0
+        (( kb == 0 && $(du_kb "$d") > 4 )) && shared=1
+        if (( DRY_RUN )); then
+            if (( kb > 0 )); then
+                note "$name: would free $(human "$kb")"
+            elif (( shared )); then
+                note "$name: would free nothing, its files are shared with other folders"
+            else
+                note "$name: already empty"
+            fi
+            TOTAL_FREED_KB=$((TOTAL_FREED_KB + kb))
+            continue
+        fi
+        rm -rf -- "$d" 2>/dev/null
+        if [[ -e "$d" ]]; then
+            left=$(kb_of "$d")
+            kb=$(( kb > left ? kb - left : 0 ))
+            warn "$name: partly in use, freed $(human "$kb"), $(human "$left") left behind"
+        elif (( kb > 0 )); then
+            good "$name: freed $(human "$kb")"
+        elif (( shared )); then
+            note "$name: removed, but its files are shared with other folders, so nothing was freed"
+        else
+            note "$name: was empty, removed"
+        fi
+        TOTAL_FREED_KB=$((TOTAL_FREED_KB + kb))
+    done
+}
+
+# Same as wipe, for shell patterns such as ~/.cache/*.kcache. compgen keeps
+# paths with spaces intact and skips patterns that match nothing.
+wipe_globs() {
+    local pat f
+    local -a matches
+    for pat in "$@"; do
+        matches=()
+        while IFS= read -r f; do
+            [[ -n "$f" ]] && matches+=("$f")
+        done < <(compgen -G "$pat" 2>/dev/null)
+        (( ${#matches[@]} )) && wipe "${matches[@]}"
+    done
+}
+
+# Like wipe, but leaves the cache alone while its app is open: the app holds
+# those files, so deleting them frees little and can corrupt its cache index.
+wipe_app() {
+    local label=$1 procs=$2 d kb=0; shift 2
+    if pgrep -x "$procs" >/dev/null 2>&1; then
+        for d in "$@"; do
+            [[ -e "$d" ]] || continue
+            kb=$((kb + $(du_kb "$d")))
+            touch_top "$d"
+        done
+        if (( kb > 0 )); then
+            warn "$label is open, so its $(human "$kb") was skipped. Close it and run again."
+            return
+        fi
+    fi
+    wipe "$@"
+}
+
+# Run one command as root and report its last output line. Never prompts:
+# root access is settled once, up front, by request_root.
+run_root() {
+    local label=$1; shift
+    if ! (( ROOT_READY )); then
+        note "$label: skipped, no root access"
+        return 1
+    fi
+    local out last
+    if out=$(sudo -n "$@" 2>&1); then
+        last=$(printf '%s' "$out" | tail -1)
+        [[ -n "$last" ]] && good "$label: ${last#==> }"
+        return 0
+    fi
+    last=$(printf '%s' "$out" | tail -1)
+    warn "$label failed: ${last#==> }"
+    HAD_ERROR=1
+    return 1
+}
+
+have_tty() { (( HAVE_TTY )); }
+
+# Build folders and partial downloads belong to a live process while a
+# package manager runs. Matched by exact process name, so an open
+# makepkg.conf or a grep for "pacman" does not count.
+pkg_manager_running() {
+    pgrep -x 'pacman|paru|yay|shelly|pikaur|trizen|aura|makepkg' >/dev/null 2>&1
+}
+
+# Values from /etc/security/faillock.conf, with the PAM defaults as fallback.
+faillock_conf() {
+    local key=$1 def=$2 v
+    v=$(grep -oE "^[[:space:]]*${key}[[:space:]]*=[[:space:]]*[0-9]+" \
+            /etc/security/faillock.conf 2>/dev/null | tail -1 | grep -oE '[0-9]+$')
+    printf '%s' "${v:-$def}"
+}
+
+# Recent failures that still count against the user, as "date time" lines.
+faillock_valid() {
+    faillock --user "$(id -un)" 2>/dev/null | awk '/^[0-9]{4}-/ && $NF == "V" {print $1, $2}'
+}
+
+# Minutes of active lockout left; 0 when not locked, -1 when it never expires.
+lockout_minutes_left() {
+    local deny unlock n last left
+    deny=$(faillock_conf deny 3)
+    unlock=$(faillock_conf unlock_time 600)
+    n=$(faillock_valid | wc -l | tr -d ' ')
+    (( n >= deny )) || { echo 0; return; }
+    (( unlock == 0 )) && { echo -1; return; }
+    last=$(faillock_valid | tail -1)
+    [[ -n "$last" ]] || { echo 0; return; }
+    last=$(date -d "$last" +%s 2>/dev/null) || { echo 0; return; }
+    left=$(( last + unlock - $(date +%s) ))
+    (( left > 0 )) || { echo 0; return; }
+    echo $(( (left + 59) / 60 ))
+}
+
+# Ask for root once, safely, or decide not to ask at all.
+request_root() {
+    if (( SKIP_SYSTEM )) || (( EUID == 0 )); then
+        return 0
+    fi
+    if (( DRY_RUN )); then
+        note "dry run: the real run would ask for your password for the system steps"
+        return 0
+    fi
+    if ! have_tty; then
+        warn "no terminal available, so the system steps are skipped (sudo is not called)"
+        return 0
+    fi
+    if sudo -n true 2>/dev/null; then
+        ROOT_READY=1
+        good "root access already authorised"
+        return 0
+    fi
+
+    printf '\n%sSystem steps need root: the package cache, the journal and old crash dumps.%s\n' "$D" "$R"
+
+    local fail_count lock_left deny unlock
+    fail_count=$(faillock_valid | wc -l | tr -d ' ')
+    lock_left=$(lockout_minutes_left)
+    deny=$(faillock_conf deny 3)
+    unlock=$(faillock_conf unlock_time 600)
+
+    if (( lock_left == -1 )); then
+        warn "sudo is locked for $(id -un) and will not unlock by itself."
+        warn "From a root shell run: faillock --reset --user $(id -un)"
+        warn "Skipping the system steps."
+        return 0
+    fi
+    if (( lock_left > 0 )); then
+        warn "sudo is locked for about $lock_left more minute(s), from earlier failed attempts."
+        warn "Not asking for a password now. Wait it out, then run again."
+        return 0
+    fi
+    if (( fail_count > 0 )); then
+        warn "$fail_count failed sudo attempt(s) still count against $(id -un)."
+        note "$(( deny - fail_count )) more wrong password(s) would lock sudo for $(( unlock / 60 )) minutes."
+    fi
+    read -r -p "   Ask for your password now? [Y/n] " reply
+    case "${reply:-y}" in
+        [nN]*) warn "skipped. Run 'clean-caches --system-only' when ready."; return 0 ;;
+    esac
+
+    if sudo -v; then
+        ROOT_READY=1
+        good "root access granted"
+        return 0
+    fi
+    warn "sudo was refused. The user caches will still be cleaned."
+    warn "If it mentioned a lockout, wait $(( unlock / 60 )) minutes before trying again."
+    return 0
+}
+
+free_kb() { df -k --output=avail "$1" 2>/dev/null | tail -1 | tr -d ' '; }
+
+# Steps
+
+step_trash() {
+    banner "Recycle Bin" "Deleted files and their index"
+    local trash="$HOME/.local/share/Trash" before after
+    if (( DRY_RUN )); then
+        wipe "$trash"
+        return
+    fi
+    if [[ -d "$trash" ]] && command -v gio >/dev/null 2>&1; then
+        # gio also empties the trash folders on other drives.
+        before=$(kb_of "$trash")
+        if gio trash --empty 2>/dev/null; then
+            after=$(kb_of "$trash")
+            if (( before > after )); then
+                good "emptied, freed $(human $(( before - after )))"
+                TOTAL_FREED_KB=$((TOTAL_FREED_KB + before - after))
+            else
+                note "already empty"
+            fi
+            return
+        fi
+        warn "gio could not empty the trash, deleting its files directly"
+    fi
+    wipe "$trash/files" "$trash/info"
+}
+
+step_thumbnails() {
+    banner "Thumbnail cache" "Regenerated by Dolphin and file dialogs"
+    wipe "$HOME/.cache/thumbnails"
+}
+
+step_browsers() {
+    banner "Browser caches" "Web page data only. Profiles, logins and bookmarks live elsewhere."
+    wipe_app "Chromium"    chromium             "$HOME/.cache/chromium"
+    wipe_app "Firefox"     'firefox|firefox-bin' "$HOME/.cache/mozilla"
+    wipe_app "Tor Browser" firefox.real          "$HOME/.cache/torbrowser"
+    wipe_app "Chrome"      chrome               "$HOME/.cache/google-chrome"
+    wipe_app "Brave"       brave                "$HOME/.cache/BraveSoftware"
+    wipe_app "Falkon"      falkon               "$HOME/.cache/falkon"
+    wipe_app "LibreWolf"   librewolf            "$HOME/.cache/librewolf"
+    wipe "$HOME/.cache/chromium-headless"
+}
+
+step_media() {
+    banner "Media app caches" "Spotify's web and song caches, player thumbnails"
+    # ~/.cache/spotify is Spotify's whole profile, login included; only the
+    # caches inside it go. Data is the song cache, refilled as you listen.
+    local s="$HOME/.cache/spotify"
+    wipe_app "Spotify" spotify \
+         "$s/Data" \
+         "$s/Browser/Cache" "$s/Browser/Code Cache" "$s/Browser/GPUCache" \
+         "$s/Browser/DawnGraphiteCache" "$s/Browser/DawnWebGPUCache" \
+         "$s/Default/Cache" "$s/Default/Code Cache" "$s/Default/GPUCache" \
+         "$s/Default/DawnGraphiteCache" "$s/Default/DawnWebGPUCache" \
+         "$s/GPUPersistentCache" "$s/component_crx_cache"
+    wipe_app "mpv"       mpv       "$HOME/.cache/mpv"
+    wipe_app "Audacious" audacious "$HOME/.cache/audacious"
+    wipe_app "VLC"       vlc       "$HOME/.cache/vlc"
+    wipe "$HOME/.cache/kio-http" "$HOME/.cache/kio-exec"
+}
+
+step_langs() {
+    banner "Developer caches" "Package downloads and build output, re-fetched on the next install or build"
+    wipe_app "uv"    uv              "$HOME/.cache/uv"
+    wipe_app "pip"   'pip|pip3'      "$HOME/.cache/pip"
+    wipe_app "Go"    go              "$HOME/.cache/go-build"
+    wipe_app "npm"   npm             "$HOME/.npm/_cacache"
+    wipe_app "Bun"   bun             "$HOME/.bun/install/cache"
+    wipe_app "Cargo" 'cargo|rustc'   "$HOME/.cargo/registry/cache" \
+                                     "$HOME/.cargo/registry/src" \
+                                     "$HOME/.cargo/git/checkouts"
+    # npx runs tools, MCP servers included, straight out of this folder.
+    if pgrep -f '/\.npm/_npx/' >/dev/null 2>&1; then
+        warn ".npm/_npx is in use by a running npx tool, so it was skipped"
+    else
+        wipe "$HOME/.npm/_npx"
+    fi
+    wipe "$HOME/.cache/pnpm" \
+         "$HOME/.cache/node-gyp" \
+         "$HOME/.cache/zig" \
+         "$HOME/.cache/deno" \
+         "$HOME/.cache/electron" \
+         "$HOME/.cache/Cypress"
+}
+
+step_pkg_user() {
+    banner "AUR build cache" "Sources and build folders, re-fetched when you next build"
+    # Wiping a build folder mid-build turns a working build into a failed one.
+    if pkg_manager_running; then
+        warn "a package manager or build is running right now"
+        warn "leaving the build folders alone; run this again once it has finished"
+        return
+    fi
+    wipe "$HOME/.cache/paru/clone" \
+         "$HOME/.cache/yay" \
+         "$HOME/.cache/Shelly"
+    note "this also clears failed AUR builds and Shelly's downgrade backups"
+}
+
+step_pkg_system() {
+    local pkg=/var/cache/pacman/pkg keep="the 2 newest versions of each installed package"
+    (( PURGE_PKG )) && keep="nothing (--purge-pkg-cache)"
+    banner "System package cache" "$pkg, keeping $keep"
+    if ! command -v paccache >/dev/null 2>&1; then
+        note "paccache is not installed (pacman-contrib), skipping"
+        return
+    fi
+    local before estimate
+    before=$(du_kb "$pkg")
+    # paccache's dry run reads the cache without root.
+    if (( PURGE_PKG )); then
+        estimate="all $(human "$before")"
+    else
+        estimate=$(paccache -dk2 2>/dev/null | tail -1 | sed -E \
+            -e 's/^==> //' \
+            -e 's/finished dry run: ([0-9]+) candidates \(disk space saved: (.*)\)/\1 old packages, \2 to free/')
+    fi
+    if (( DRY_RUN )); then
+        if (( PURGE_PKG )); then
+            note "would run: sudo paccache -rk0 (drops $estimate)"
+        else
+            note "would run: sudo paccache -rk2, then sudo paccache -ruk0"
+            note "paccache estimate: $estimate"
+        fi
+        note "would also clear leftover download-* folders"
+        return
+    fi
+    if ! (( ROOT_READY )); then
+        note "skipped, no root access. paccache estimate: $estimate"
+        note "run 'clean-caches --system-only' to clear it"
+        return
+    fi
+    if (( PURGE_PKG )); then
+        run_root "all packages" paccache -rk0
+    else
+        run_root "old versions" paccache -rk2
+        run_root "uninstalled packages" paccache -ruk0
+    fi
+    local after
+    after=$(du_kb "$pkg")
+    if (( before > after )); then
+        TOTAL_FREED_KB=$((TOTAL_FREED_KB + before - after))
+        note "cache is now $(human "$after")"
+    else
+        note "nothing to trim, the cache is $(human "$after")"
+    fi
+    # Leftovers from interrupted downloads. An active download owns one of
+    # these folders, so they wait until no package manager is running.
+    if pkg_manager_running; then
+        note "a package manager is running, so download-* folders were left alone"
+        return
+    fi
+    local leftovers kb
+    leftovers=$(find "$pkg" -maxdepth 1 -type d -name 'download-*' 2>/dev/null | wc -l | tr -d ' ')
+    if (( leftovers == 0 )); then
+        note "no leftover download folders"
+        return
+    fi
+    kb=$(sudo -n du -sk "$pkg"/download-* 2>/dev/null | awk '{ s += $1 } END { print s + 0 }')
+    if run_root "leftover downloads" find "$pkg" -maxdepth 1 -type d -name 'download-*' -exec rm -rf {} +; then
+        good "$leftovers stale download folder(s) removed, freed $(human "$kb")"
+        TOTAL_FREED_KB=$((TOTAL_FREED_KB + kb))
+    fi
+}
+
+step_wine() {
+    banner "Windows-compatibility downloads" "Installers and archives, re-fetched when needed"
+    wipe_app "Lutris" lutris "$HOME/.cache/lutris"
+    wipe "$HOME/.cache/winetricks" \
+         "$HOME/.cache/wine" \
+         "$HOME/.cache/ProtonPlus/archives" \
+         "$HOME/.cache/protonfixes"
+}
+
+step_emulators() {
+    banner "Emulator and Steam caches" "Shader and translation caches, rebuilt in-game"
+    wipe_app "RPCS3"   rpcs3        "$HOME/.cache/rpcs3"
+    wipe_app "Dolphin" dolphin-emu  "$HOME/.cache/dolphin-emu"
+    wipe_app "yuzu"    yuzu         "$HOME/.cache/yuzu"
+    wipe_app "Ryujinx" 'Ryujinx|ryujinx' "$HOME/.cache/ryujinx"
+    wipe_app "Steam"   steam        "$HOME/.cache/steam"
+}
+
+step_logs() {
+    banner "Logs and crash dumps" "Journal and crash dumps older than 7 days, old session error files"
+    local dumps=/var/lib/systemd/coredump kb f
+    if (( DRY_RUN )); then
+        note "would run: sudo journalctl --vacuum-time=7d"
+    else
+        run_root "journal" journalctl --vacuum-time=7d
+    fi
+    kb=$(find "$dumps" -maxdepth 1 -type f -mtime +7 -printf '%k\n' 2>/dev/null | awk '{ s += $1 } END { print s + 0 }')
+    if (( kb == 0 )); then
+        note "no crash dumps older than 7 days"
+    elif (( DRY_RUN )); then
+        note "crash dumps: would free $(human "$kb")"
+        TOTAL_FREED_KB=$((TOTAL_FREED_KB + kb))
+    elif run_root "crash dumps" find "$dumps" -maxdepth 1 -type f -mtime +7 -delete; then
+        good "crash dumps: freed $(human "$kb")"
+        TOTAL_FREED_KB=$((TOTAL_FREED_KB + kb))
+    fi
+    for f in "$HOME/.xsession-errors" "$HOME/.xsession-errors.old"; do
+        [[ -s "$f" ]] || continue
+        kb=$(du_kb "$f")
+        if (( DRY_RUN )); then
+            note "$(basename "$f"): would empty ($(human "$kb"))"
+        elif : > "$f" 2>/dev/null; then
+            good "$(basename "$f"): emptied ($(human "$kb"))"
+        else
+            continue
+        fi
+        TOTAL_FREED_KB=$((TOTAL_FREED_KB + kb))
+    done
+    wipe "$HOME/.cache/dbus" "$HOME/.cache/gstreamer-1.0"
+}
+
+# Small per-app caches: no re-downloads, only a rebuild on next start.
+# ~/.cache/fish is not here: fish does not regenerate its man-page
+# completions by itself once they are deleted.
+step_app_caches() {
+    banner "Application leftovers" "Small per-app caches, rebuilt on next start"
+    wipe "$HOME/.cache/httpdirfs" \
+         "$HOME/.cache/appstream" \
+         "$HOME/.cache/systemsettings" \
+         "$HOME/.cache/dolphin" \
+         "$HOME/.cache/discover" \
+         "$HOME/.cache/plasmashell" \
+         "$HOME/.cache/kdenlive" \
+         "$HOME/.cache/virt-manager" \
+         "$HOME/.cache/easyeffects" \
+         "$HOME/.cache/legendary" \
+         "$HOME/.cache/spotifast" \
+         "$HOME/.cache/AmethystModManager" \
+         "$HOME/.cache/gtk-4.0" \
+         "$HOME/.cache/flatpak" \
+         "$HOME/.cache/fontconfig"
+    local had_sycoca=0
+    compgen -G "$HOME/.cache/ksycoca6_*" >/dev/null && had_sycoca=1
+    wipe_globs "$HOME/.cache/*.kcache" \
+               "$HOME/.cache/ksycoca6_*" \
+               "$HOME/.cache/event-sound-cache.tdb.*"
+    # Without this database the launcher can show an empty menu until the
+    # next login, so rebuild it now.
+    if (( had_sycoca && ! DRY_RUN )) && command -v kbuildsycoca6 >/dev/null 2>&1; then
+        if kbuildsycoca6 >/dev/null 2>&1; then
+            good "KDE app menu database rebuilt"
+        else
+            warn "kbuildsycoca6 failed; the app menu rebuilds at next login"
+        fi
+    fi
+}
+
+# Opt-in. These come back, but rebuilding them costs time or bandwidth.
+step_deep() {
+    banner "Deep clean: GPU shaders and slow-to-rebuild caches" "Expect a slower first launch afterwards"
+    wipe "${DEEP_PATHS[@]}"
+    note "games and video may stutter briefly while shaders recompile,"
+    note "and LM Studio downloads its pending update again"
+}
+
+# flatpak has no dry run for this, so answering "n" to its prompt lists the
+# candidates without removing anything. Rows look like " 1.  <id>  <branch>  r".
+flatpak_unused() {
+    printf 'n\n' | flatpak uninstall "$1" --unused 2>&1
+}
+
+step_flatpak() {
+    banner "Flatpak runtimes" "Runtime versions that no installed app uses"
+    if ! command -v flatpak >/dev/null 2>&1; then
+        note "flatpak is not installed, skipping"
+        return
+    fi
+    local inst out rows
+    for inst in --user --system; do
+        out=$(flatpak_unused "$inst")
+        if grep -q 'Nothing unused' <<<"$out"; then
+            note "${inst#--}: no unused runtimes"
+            continue
+        fi
+        rows=$(awk '$1 ~ /^[0-9]+\.$/ { print $2 "//" $3 }' <<<"$out")
+        if [[ -z "$rows" ]]; then
+            warn "${inst#--}: could not read flatpak's list; run 'flatpak uninstall $inst --unused' to check"
+            continue
+        fi
+        if (( DRY_RUN )); then
+            note "${inst#--}: would remove"
+            printf '%s\n' "$rows" | sed 's/^/        /'
+            continue
+        fi
+        printf '%s\n' "$rows" | sed "s/^/   removing (${inst#--}): /"
+        if flatpak uninstall "$inst" --unused --noninteractive >/dev/null 2>&1; then
+            good "${inst#--}: unused runtimes removed"
+        else
+            warn "${inst#--}: flatpak reported a problem"
+            HAD_ERROR=1
+        fi
+    done
+}
+
+# Big caches this script leaves alone, so they are not a mystery when the
+# disk fills up. Threshold: 500 MiB.
+report_large_caches() {
+    local kb path label d
+    local -a rows=()
+    while IFS=$'\t' read -r kb path; do
+        (( kb >= 512000 )) || continue
+        [[ -n "${TOUCHED[${path#"$HOME"/.cache/}]:-}" ]] && continue
+        label=${path/#"$HOME"/\~}
+        for d in "${DEEP_PATHS[@]}"; do
+            [[ "$path" == "$d" ]] && label+="  (--deep clears this)"
+        done
+        rows+=("$(printf '%9s  %s' "$(human "$kb")" "$label")")
+    done < <(du -sk "$HOME"/.cache/* "$HOME"/.var/app/*/cache 2>/dev/null | sort -rn)
+    (( ${#rows[@]} )) || return 0
+    printf '\n   %sLarge caches this script does not clear:%s\n' "$D" "$R"
+    for label in "${rows[@]}"; do printf '    %s\n' "$label"; done
+    printf '   %sCheck which app owns one before deleting it by hand.%s\n' "$D" "$R"
+}
+
+# Main
+
+if (( EUID == 0 )); then
+    printf '%sDo not run this as root.%s It asks for sudo itself when a step needs it.\n' "$RED" "$R"
+    exit 1
+fi
+
+# --check-sudo uses only non-interactive probes, which pam_faillock does not
+# count as failures.
+if (( CHECK_SUDO )); then
+    n=$(faillock_valid | wc -l | tr -d ' ')
+    left=$(lockout_minutes_left)
+    printf 'user: %s\n' "$(id -un)"
+    printf 'recent failed sudo attempts on record: %s\n' "$n"
+    if (( left == -1 )); then
+        printf 'sudo: LOCKED until an administrator resets it\n'
+        printf '      from a root shell: faillock --reset --user %s\n' "$(id -un)"
+    elif (( left > 0 )); then
+        printf 'sudo: LOCKED for about %d more minute(s)\n' "$left"
+    else
+        printf 'sudo: available (not locked)\n'
+    fi
+    if sudo -n true 2>/dev/null; then
+        printf 'cached credentials: yes, no password needed right now\n'
+    else
+        printf 'cached credentials: no, a password will be asked\n'
+    fi
+    exit 0
+fi
+
+# Two runs at once would race on the same folders and interleave the log.
+# The kernel releases this lock even if the script is killed.
+if command -v flock >/dev/null 2>&1; then
+    LOCK_FILE="${XDG_RUNTIME_DIR:-/tmp}/clean-caches.$(id -u).lock"
+    if exec 9>"$LOCK_FILE" 2>/dev/null && ! flock -n 9; then
+        printf '%sAnother cleanup is already running, so this one is exiting.%s\n' "$YELLOW" "$R"
+        exit 1
+    fi
+fi
+
+# Set up after --check-sudo, so a status check keeps the previous run's log.
+# The log copy has the colour codes stripped.
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/clean-caches"
+if mkdir -p "$STATE_DIR" 2>/dev/null && : > "$STATE_DIR/last-run.log" 2>/dev/null; then
+    LOG="$STATE_DIR/last-run.log"
+    exec > >(tee >(sed -u -E 's/\x1b\[[0-9;]*[A-Za-z]//g' >> "$LOG")) 2>&1
+fi
+
+clear 2>/dev/null || true
+printf '%s\n' "$RULE"
+printf ' %sCache & Temporary File Cleanup%s\n' "$B$GREEN" "$R"
+printf ' %sFrees disk space. Everything removed here is rebuilt or re-downloaded by its app.%s\n' "$D" "$R"
+printf '%s\n' "$RULE"
+printf ' %s%s%s\n' "$D" "$(date '+%A %d %B %Y, %H:%M')" "$R"
+
+START_FREE_KB=$(free_kb "$HOME")
+CACHE_BEFORE_KB=$(du_kb "$HOME/.cache")
+note "Free space: $(human "$START_FREE_KB")"
+note "Application caches: $(human "$CACHE_BEFORE_KB") in ~/.cache"
+(( DRY_RUN )) && printf '\n%sDRY RUN: nothing will be deleted.%s\n' "$YELLOW$B" "$R"
+
+request_root
+
+if (( SYSTEM_ONLY )); then
+    TOTAL_STEPS=2
+    step_pkg_system
+    step_logs
+else
+    TOTAL_STEPS=12
+    (( DEEP )) && TOTAL_STEPS=13
+    step_trash
+    step_thumbnails
+    step_browsers
+    step_media
+    step_langs
+    step_pkg_user
+    step_pkg_system
+    step_wine
+    step_emulators
+    step_logs
+    step_app_caches
+    (( DEEP )) && step_deep
+    step_flatpak
+fi
+flush_missing
+
+printf '\n%s\n' "$RULE"
+printf ' %sDone%s\n' "$B$GREEN" "$R"
+printf '%s\n' "$RULE"
+
+# btrfs reports freed space only after the transaction commits.
+sync -f "$HOME" 2>/dev/null
+END_FREE_KB=$(free_kb "$HOME")
+CACHE_AFTER_KB=$(du_kb "$HOME/.cache")
+
+if (( DRY_RUN )); then
+    printf '   Would reclaim:  %s%s%s\n' "$B$GREEN" "$(human "$TOTAL_FREED_KB")" "$R"
+    printf '   Caches today:   %s in ~/.cache\n' "$(human "$CACHE_AFTER_KB")"
+else
+    printf '   Reclaimed by this run:  %s%s%s\n' "$B$GREEN" "$(human "$TOTAL_FREED_KB")" "$R"
+    printf '   Caches:     %s → %s\n' "$(human "$CACHE_BEFORE_KB")" "$(human "$CACHE_AFTER_KB")"
+    printf '   Free space: %s → %s\n' "$(human "$START_FREE_KB")" "$(human "$END_FREE_KB")"
+fi
+if ! (( ROOT_READY || SKIP_SYSTEM || DRY_RUN )); then
+    printf '\n   %sThe system steps were skipped. Run %s\047clean-caches --system-only\047%s%s\n' "$D" "$R" "$D" "$R"
+    printf '   %sto clear the package cache, the journal and old crash dumps.%s\n' "$D" "$R"
+fi
+if ! (( DEEP || SYSTEM_ONLY )); then
+    deep_kb=0
+    for d in "${DEEP_PATHS[@]}"; do deep_kb=$((deep_kb + $(du_kb "$d"))); done
+    if (( deep_kb > 0 )); then
+        printf '\n   %sLeft for --deep: %s of GPU shader caches and slow-to-rebuild app caches.%s\n' \
+            "$D" "$(human "$deep_kb")" "$R"
+        printf '   %sClearing them makes the next game, video and app launch slower.%s\n' "$D" "$R"
+    fi
+fi
+(( SYSTEM_ONLY )) || report_large_caches
+(( DRY_RUN )) && printf '\n%sThis was a dry run. Nothing was deleted.%s\n' "$YELLOW$B" "$R"
+(( HAD_ERROR )) && printf '\n%sSome steps reported problems (see above). Nothing outside the cache list was touched.%s\n' "$YELLOW" "$R"
+[[ -n "$LOG" ]] && printf '\n   %sFull log: %s%s\n' "$D" "$LOG" "$R"
+
+printf '\n'
+(( NO_PAUSE )) && exit 0
+printf 'Press Enter to close.'
+read -r _
+exit 0

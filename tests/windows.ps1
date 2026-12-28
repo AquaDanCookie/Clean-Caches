@@ -207,8 +207,8 @@ function Compare-Removed([string]$What, [string[]]$Before, [string[]]$After, [st
     $gone = @($Before | Where-Object { $_ -notin $After })
     $extra = @($gone | Where-Object { $_ -notin $Expected })
     $missed = @($Expected | Where-Object { $_ -notin $gone })
-    foreach ($path in $extra) { Write-Host "  should have stayed: $path" }
-    foreach ($path in $missed) { Write-Host "  should be gone:     $path" }
+    foreach ($path in $extra | Select-Object -First 8) { Write-Host "  should have stayed: $path" }
+    foreach ($path in $missed | Select-Object -First 8) { Write-Host "  should be gone:     $path" }
     Check "$What ($($gone.Count) files removed, $($Expected.Count) expected)" (-not $extra.Count -and -not $missed.Count)
 }
 
@@ -245,8 +245,8 @@ try {
     $missingFixture = @($Normal + $DeepOnly + $SlackCache + $Keep | Where-Object { $_ -notin $before })
     Check 'every fixture exists' (-not $missingFixture.Count)
 
-    foreach ($bad in '--dry-rum', '-DryRun:', 'DryRun', '-WhatIf') {
-        $run = Invoke-Cleaner $root @($bad)
+    foreach ($bad in '--dry-rum', '-DryRun:', '--dry-run:', '-DryRun: -NoPause', '-DryRun:true', 'DryRun', '-WhatIf', '-') {
+        $run = Invoke-Cleaner $root ($bad -split ' ')
         Check "unknown option $bad stops the script" ($run.Code -eq 2)
     }
     $run = Invoke-Cleaner $root '--no-system', '-SystemOnly'

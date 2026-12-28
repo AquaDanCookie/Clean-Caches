@@ -44,6 +44,12 @@ $SystemOnly = $false
 $Deep = $false
 $WorkerPipe = ''
 
+# powershell -File silently drops a last argument that ends in a colon, so
+# "-DryRun:" would arrive here as a run without any options.
+foreach ($word in [Environment]::GetCommandLineArgs()) {
+    if ($word -match '^-.*:\z') { Write-Host "Unknown option: $word (try --help)"; exit 2 }
+}
+
 for ($i = 0; $i -lt $args.Count; $i++) {
     $option = [string]$args[$i]
     $name = ''

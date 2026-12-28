@@ -181,10 +181,10 @@ function New-Profile([string]$Name) {
     New-Link '/h' "$root\$Local\uv\cache\archive\linked" "$root\Documents\project\linked"
 
     $links = @(
-        @('/j', "$Chrome\Default\Cache\junction", 'Documents\Vault')
-        @('/d', "$Local\npm-cache\_cacache\folder link", 'Documents\Vault')
-        @('', "$Local\npm-cache\_cacache\file link", 'Documents\letter.docx')
-        @('/j', "$Local\pip\Cache", 'Documents\Pip store')
+        @('/j', "$Chrome\Default\Cache\junction", 'Documents\Vault'),
+        @('/d', "$Local\npm-cache\_cacache\folder link", 'Documents\Vault'),
+        @('', "$Local\npm-cache\_cacache\file link", 'Documents\letter.docx'),
+        @('/j', "$Local\pip\Cache", 'Documents\Pip store'),
         @('/j', "$Local\NuGet", 'Documents\Nuget')
     )
     foreach ($link in $links) {

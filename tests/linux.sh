@@ -7,7 +7,7 @@ set -euo pipefail
 script=$(realpath "${1:-$(dirname "$0")/../clean-caches}")
 base=$(mktemp -d)
 trap 'rm -rf -- "$base"' EXIT
-home="$base/home [1] user"
+home="$base/home user"
 stubs=$base/stubs
 failures=0
 

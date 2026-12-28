@@ -1,0 +1,121 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build for ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - platform: linux
+            os: ubuntu-22.04
+          - platform: windows
+            os: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Package
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          name="Clean-Caches-${GITHUB_REF_NAME//\//-}-${PLATFORM}"
+          mkdir -p "release/${name}/assets"
+          cp README.md LICENSE CHANGELOG.md "release/${name}/"
+          cp -r docs "release/${name}/"
+          if [ "$PLATFORM" = windows ]; then
+            cp clean-caches.ps1 clean-caches.cmd install.ps1 install.cmd "release/${name}/"
+            cp assets/clean-caches.ico assets/clean-caches-256.png "release/${name}/assets/"
+            cd release
+            7z a "${name}.zip" "${name}"
+          else
+            cp clean-caches clean-caches.desktop.in install.sh "release/${name}/"
+            cp assets/*.png assets/*.svg "release/${name}/assets/"
+            cd release
+            tar -czf "${name}.tar.gz" "${name}"
+          fi
+          rm -r "${name}"
+
+      # Unpacks the archive again, so the files that get tested are the ones
+      # people download.
+      - name: Run the packaged Linux version
+        if: matrix.platform == 'linux'
+        run: |
+          set -euo pipefail
+          mkdir unpacked
+          tar -xzf release/*.tar.gz -C unpacked
+          cd unpacked/*/
+          "$GITHUB_WORKSPACE/tests/linux.sh" ./clean-caches
+          export HOME="$RUNNER_TEMP/home"
+          mkdir -p "$HOME"
+          ./install.sh
+          "$HOME/.local/bin/clean-caches" --help
+          ./install.sh --uninstall
+          test ! -e "$HOME/.local/bin/clean-caches"
+
+      - name: Run the packaged Windows version
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          Expand-Archive (Get-Item release/*.zip) unpacked
+          $folder = (Get-ChildItem unpacked -Directory).FullName
+          ./tests/windows.ps1 -Shell powershell -Folder $folder
+
+      - name: Upload build
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.platform }}
+          path: release/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Download builds
+        uses: actions/download-artifact@v8
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Read notes from the changelog
+        run: |
+          set -euo pipefail
+          awk -v head="## [${GITHUB_REF_NAME#v}]" '
+            index($0, "## [") == 1 { on = (index($0, head) == 1); next }
+            on
+          ' CHANGELOG.md > changes.md
+          if ! grep -q '[^[:space:]]' changes.md; then
+            echo "CHANGELOG.md has no notes for ${GITHUB_REF_NAME}" >&2
+            exit 1
+          fi
+          { echo "## What's new"; cat changes.md; } > notes.md
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --title "Clean Caches ${GITHUB_REF_NAME}" \
+            --notes-file notes.md \
+            --generate-notes \
+            --verify-tag

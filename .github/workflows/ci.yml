@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Check syntax
+        run: |
+          bash -n clean-caches
+          shellcheck --severity=error clean-caches install.sh tests/linux.sh
+
+      - name: Clean a fake home folder
+        run: tests/linux.sh
+
+  windows:
+    name: Windows (${{ matrix.shell }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # powershell is 5.1, pwsh is 7.
+        shell: [powershell, pwsh]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Clean a fake profile
+        shell: pwsh
+        run: ./tests/windows.ps1 -Shell ${{ matrix.shell }}
